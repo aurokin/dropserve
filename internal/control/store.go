@@ -5,6 +5,7 @@ import (
 	"encoding/base32"
 	"errors"
 	"fmt"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -34,6 +35,15 @@ const (
 	PortalExpired PortalState = "expired"
 )
 
+// PortalMode distinguishes an upload portal (browser sends files to the
+// server) from a host portal (server serves a single file out for download).
+type PortalMode string
+
+const (
+	PortalModeUpload PortalMode = "upload"
+	PortalModeHost   PortalMode = "host"
+)
+
 type Portal struct {
 	ID                   string
 	DestAbs              string
@@ -45,6 +55,17 @@ type Portal struct {
 	ClientTokens         map[string]struct{}
 	ActiveUploads        int
 	State                PortalState
+	// Host-mode fields. Mode defaults to PortalModeUpload. When Mode is
+	// PortalModeHost the portal serves HostRelpath (relative to DestAbs) for
+	// download instead of accepting uploads.
+	Mode        PortalMode
+	HostRelpath string
+	HostSize    int64
+	// HostFileInfo is the hosted file's identity (device+inode) captured at
+	// creation. Downloads verify the current file still matches it via
+	// os.SameFile, so a symlink, hard link, or directory swapped into the path
+	// afterwards is rejected while in-place edits of the same file still serve.
+	HostFileInfo os.FileInfo
 }
 
 type UploadStatus string
@@ -77,6 +98,10 @@ type CreatePortalInput struct {
 	Reusable             bool
 	DefaultPolicy        string
 	AutorenameOnConflict bool
+	Mode                 PortalMode
+	HostRelpath          string
+	HostSize             int64
+	HostFileInfo         os.FileInfo
 }
 
 type CreateUploadInput struct {
@@ -114,6 +139,11 @@ func (s *Store) CreatePortal(input CreatePortalInput) (Portal, error) {
 		minutes = defaultOpenMinutes
 	}
 
+	mode := input.Mode
+	if mode == "" {
+		mode = PortalModeUpload
+	}
+
 	now := time.Now()
 	portal := Portal{
 		ID:                   id,
@@ -125,6 +155,10 @@ func (s *Store) CreatePortal(input CreatePortalInput) (Portal, error) {
 		AutorenameOnConflict: input.AutorenameOnConflict,
 		ClientTokens:         make(map[string]struct{}),
 		State:                PortalOpen,
+		Mode:                 mode,
+		HostRelpath:          input.HostRelpath,
+		HostSize:             input.HostSize,
+		HostFileInfo:         input.HostFileInfo,
 	}
 
 	s.mu.Lock()

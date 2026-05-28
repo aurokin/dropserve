@@ -6,8 +6,11 @@ import (
 	"errors"
 	"log"
 	"net/http"
+	"os"
 	"strings"
 	"time"
+
+	"dropserve/internal/pathsafe"
 )
 
 type Server struct {
@@ -66,12 +69,22 @@ func (s *Server) handleCreatePortal(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	mode, hostRelpath, hostSize, hostFileInfo, err := s.resolveMode(req)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, errorResponse{Error: err.Error()})
+		return
+	}
+
 	portal, err := s.store.CreatePortal(CreatePortalInput{
 		DestAbs:              req.DestAbs,
 		OpenMinutes:          req.OpenMinutes,
 		Reusable:             req.Reusable,
 		DefaultPolicy:        policy,
 		AutorenameOnConflict: req.AutorenameOnConflict,
+		Mode:                 mode,
+		HostRelpath:          hostRelpath,
+		HostSize:             hostSize,
+		HostFileInfo:         hostFileInfo,
 	})
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, errorResponse{Error: "failed to create portal"})
@@ -81,9 +94,40 @@ func (s *Server) handleCreatePortal(w http.ResponseWriter, r *http.Request) {
 	resp := CreatePortalResponse{
 		PortalID:  portal.ID,
 		ExpiresAt: portal.OpenUntil.Format(time.RFC3339),
+		Mode:      string(portal.Mode),
 	}
 
 	writeJSON(w, http.StatusOK, resp)
+}
+
+// resolveMode validates the requested portal mode. For host portals it confirms
+// the named file exists under DestAbs and returns its size plus its FileInfo,
+// pinned at creation so downloads can detect a later file/dir swap.
+func (s *Server) resolveMode(req CreatePortalRequest) (PortalMode, string, int64, os.FileInfo, error) {
+	mode := PortalMode(strings.TrimSpace(strings.ToLower(req.Mode)))
+	if mode == "" || mode == PortalModeUpload {
+		return PortalModeUpload, "", 0, nil, nil
+	}
+	if mode != PortalModeHost {
+		return "", "", 0, nil, errors.New("mode must be upload or host")
+	}
+
+	relpath, err := pathsafe.SanitizeRelpath(req.HostRelpath)
+	if err != nil {
+		return "", "", 0, nil, errors.New("invalid host file")
+	}
+	finalAbs, err := pathsafe.JoinAndVerify(req.DestAbs, relpath)
+	if err != nil {
+		return "", "", 0, nil, errors.New("invalid host file")
+	}
+	info, err := os.Stat(finalAbs)
+	if err != nil {
+		return "", "", 0, nil, errors.New("host file not found")
+	}
+	if !info.Mode().IsRegular() {
+		return "", "", 0, nil, errors.New("host target must be a regular file")
+	}
+	return PortalModeHost, relpath, info.Size(), info, nil
 }
 
 func (s *Server) withRequestID(next http.Handler) http.Handler {
