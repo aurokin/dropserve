@@ -35,6 +35,21 @@ func PortalIdleMaxAge() time.Duration {
 	return durationSecondsFromEnv("DROPSERVE_PORTAL_IDLE_MAX_SECONDS", defaultPortalIdleMaxSeconds)
 }
 
+// MaxUploadBytes returns the per-file upload ceiling in bytes. A value of 0
+// (the default, and the value used for an unset or invalid env var) means no
+// limit, preserving historical behavior.
+func MaxUploadBytes() int64 {
+	raw := strings.TrimSpace(os.Getenv("DROPSERVE_MAX_UPLOAD_BYTES"))
+	if raw == "" {
+		return 0
+	}
+	value, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || value < 0 {
+		return 0
+	}
+	return value
+}
+
 func SweepRoots() []string {
 	raw := strings.TrimSpace(os.Getenv("DROPSERVE_SWEEP_ROOTS"))
 	if raw == "" {

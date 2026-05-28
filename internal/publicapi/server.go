@@ -11,6 +11,7 @@ import (
 	"io"
 	"io/fs"
 	"log"
+	"mime"
 	"net/http"
 	"os"
 	"path"
@@ -25,11 +26,12 @@ import (
 )
 
 type Server struct {
-	store       *control.Store
-	logger      *log.Logger
-	tempDirName string
-	assets      fs.FS
-	indexHTML   []byte
+	store          *control.Store
+	logger         *log.Logger
+	tempDirName    string
+	maxUploadBytes int64
+	assets         fs.FS
+	indexHTML      []byte
 }
 
 type errorResponse struct {
@@ -53,6 +55,13 @@ type PortalInfoResponse struct {
 
 type ClosePortalResponse struct {
 	Status string `json:"status"`
+}
+
+type HostedInfoResponse struct {
+	PortalID  string `json:"portal_id"`
+	Filename  string `json:"filename"`
+	Size      int64  `json:"size"`
+	ExpiresAt string `json:"expires_at"`
 }
 
 type ClaimPolicy struct {
@@ -1037,11 +1046,12 @@ func NewServer(store *control.Store, logger *log.Logger) *Server {
 	}
 
 	return &Server{
-		store:       store,
-		logger:      logger,
-		tempDirName: config.TempDirName(),
-		assets:      assets,
-		indexHTML:   indexHTML,
+		store:          store,
+		logger:         logger,
+		tempDirName:    config.TempDirName(),
+		maxUploadBytes: config.MaxUploadBytes(),
+		assets:         assets,
+		indexHTML:      indexHTML,
 	}
 }
 
@@ -1052,6 +1062,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("/api/portals/", s.handlePortals)
 	mux.HandleFunc("/api/uploads/", s.handleUploads)
 	mux.HandleFunc("/p/", s.handlePortalPage)
+	mux.HandleFunc("/d/", s.handleDownloadPage)
 	mux.HandleFunc("/", s.handleLanding)
 	return s.withRequestID(mux)
 }
@@ -1091,7 +1102,50 @@ func (s *Server) handlePortalPage(w http.ResponseWriter, r *http.Request) {
 	}
 
 	portalID := segments[0]
-	if _, err := s.store.PortalByID(portalID); err != nil {
+	portal, err := s.store.PortalByID(portalID)
+	if err != nil {
+		s.serveNotFound(w, r)
+		return
+	}
+	if portal.Mode == control.PortalModeHost {
+		// Host portals are served for download at /d/<id>, not the upload UI.
+		s.serveNotFound(w, r)
+		return
+	}
+
+	s.serveIndex(w, r)
+}
+
+func (s *Server) handleDownloadPage(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		writeJSON(w, http.StatusMethodNotAllowed, errorResponse{Error: "method not allowed"})
+		return
+	}
+
+	pathValue := strings.TrimPrefix(r.URL.Path, "/d/")
+	if pathValue == r.URL.Path {
+		http.NotFound(w, r)
+		return
+	}
+
+	segments := strings.Split(strings.Trim(pathValue, "/"), "/")
+	if len(segments) != 1 || strings.TrimSpace(segments[0]) == "" {
+		s.serveNotFound(w, r)
+		return
+	}
+
+	portal, err := s.store.PortalByID(segments[0])
+	if err != nil {
+		// An expired/closed portal still exists conceptually; serve the SPA so the
+		// download page can render its "link expired" state instead of a bare 404.
+		if errors.Is(err, control.ErrPortalClosed) {
+			s.serveIndex(w, r)
+			return
+		}
+		s.serveNotFound(w, r)
+		return
+	}
+	if portal.Mode != control.PortalModeHost {
 		s.serveNotFound(w, r)
 		return
 	}
@@ -1126,6 +1180,10 @@ func (s *Server) handlePortals(w http.ResponseWriter, r *http.Request) {
 		s.handlePreflight(w, r, portalID)
 	case "close":
 		s.handleClose(w, r, portalID)
+	case "hosted":
+		s.handleHostedInfo(w, r, portalID)
+	case "download":
+		s.handleDownload(w, r, portalID)
 	default:
 		writeJSON(w, http.StatusNotFound, errorResponse{Error: "not found"})
 	}
@@ -1179,6 +1237,13 @@ func (s *Server) handleClaim(w http.ResponseWriter, r *http.Request, portalID st
 		return
 	}
 
+	// Host portals are download-only; their ID travels in the public /d/ link, so
+	// claim must not hand a token to recipients (which would let them close it).
+	if portal, err := s.store.PortalByID(portalID); err == nil && portal.Mode == control.PortalModeHost {
+		writeJSON(w, http.StatusNotFound, errorResponse{Error: "portal not found"})
+		return
+	}
+
 	result, err := s.store.ClaimPortal(portalID)
 	if err != nil {
 		switch {
@@ -1229,6 +1294,13 @@ func (s *Server) handlePreflight(w http.ResponseWriter, r *http.Request, portalI
 
 	if portal.State == control.PortalClosing {
 		writeJSON(w, http.StatusGone, errorResponse{Error: "portal closed"})
+		return
+	}
+
+	// Host portals don't accept uploads; refuse preflight so recipients can't use
+	// it to probe which sibling files exist in the hosted directory.
+	if portal.Mode == control.PortalModeHost {
+		writeJSON(w, http.StatusNotFound, errorResponse{Error: "portal not found"})
 		return
 	}
 
@@ -1303,6 +1375,11 @@ func (s *Server) handleInitUpload(w http.ResponseWriter, r *http.Request, portal
 		return
 	}
 
+	if portal.Mode == control.PortalModeHost {
+		writeJSON(w, http.StatusNotFound, errorResponse{Error: "portal not found"})
+		return
+	}
+
 	if !s.requireClientToken(w, r, portalID) {
 		return
 	}
@@ -1321,6 +1398,10 @@ func (s *Server) handleInitUpload(w http.ResponseWriter, r *http.Request, portal
 	}
 	if req.Size < 0 {
 		writeJSON(w, http.StatusBadRequest, errorResponse{Error: "size must be non-negative"})
+		return
+	}
+	if s.maxUploadBytes > 0 && req.Size > s.maxUploadBytes {
+		writeJSON(w, http.StatusRequestEntityTooLarge, errorResponse{Error: "file exceeds maximum upload size"})
 		return
 	}
 
@@ -1413,6 +1494,12 @@ func (s *Server) handleClose(w http.ResponseWriter, r *http.Request, portalID st
 		return
 	}
 
+	// Host portals are download-only and not closable by recipients.
+	if portal, err := s.store.PortalByID(portalID); err == nil && portal.Mode == control.PortalModeHost {
+		writeJSON(w, http.StatusNotFound, errorResponse{Error: "portal not found"})
+		return
+	}
+
 	if !s.requireClientToken(w, r, portalID) {
 		return
 	}
@@ -1438,6 +1525,111 @@ func (s *Server) handleClose(w http.ResponseWriter, r *http.Request, portalID st
 	s.cleanupPortalTempDir(portal)
 
 	writeJSON(w, http.StatusOK, ClosePortalResponse{Status: "closed"})
+}
+
+func (s *Server) handleHostedInfo(w http.ResponseWriter, r *http.Request, portalID string) {
+	if r.Method != http.MethodGet {
+		writeJSON(w, http.StatusMethodNotAllowed, errorResponse{Error: "method not allowed"})
+		return
+	}
+
+	portal, ok := s.loadHostPortal(w, portalID)
+	if !ok {
+		return
+	}
+
+	// Don't advertise a download for a file that has since been deleted or
+	// swapped; downloading it would only return an error.
+	servePath, ok := hostFilePath(portal)
+	if !ok {
+		writeJSON(w, http.StatusNotFound, errorResponse{Error: "hosted file not found"})
+		return
+	}
+
+	// Report the current size: in-place edits of the same file are allowed, so
+	// the creation-time size can be stale relative to what /download serves.
+	size := portal.HostSize
+	if info, err := os.Stat(servePath); err == nil {
+		size = info.Size()
+	}
+
+	writeJSON(w, http.StatusOK, HostedInfoResponse{
+		PortalID:  portal.ID,
+		Filename:  path.Base(portal.HostRelpath),
+		Size:      size,
+		ExpiresAt: portal.OpenUntil.Format(time.RFC3339),
+	})
+}
+
+func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request, portalID string) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		writeJSON(w, http.StatusMethodNotAllowed, errorResponse{Error: "method not allowed"})
+		return
+	}
+
+	portal, ok := s.loadHostPortal(w, portalID)
+	if !ok {
+		return
+	}
+
+	servePath, ok := hostFilePath(portal)
+	if !ok {
+		// The current path no longer resolves to the file pinned at creation
+		// (file or a parent directory was swapped, or it was deleted).
+		writeJSON(w, http.StatusNotFound, errorResponse{Error: "hosted file not found"})
+		return
+	}
+
+	file, err := os.Open(servePath)
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, errorResponse{Error: "hosted file not found"})
+		return
+	}
+	defer func() {
+		_ = file.Close()
+	}()
+
+	// Re-verify identity on the opened descriptor, not just the path: a swap
+	// between hostFilePath's check and os.Open could otherwise race a different
+	// file (or symlink target) into being served. SameFile on the open fd's stat
+	// pins us to exactly the file we opened.
+	info, err := file.Stat()
+	if err != nil || !info.Mode().IsRegular() || portal.HostFileInfo == nil || !os.SameFile(info, portal.HostFileInfo) {
+		writeJSON(w, http.StatusNotFound, errorResponse{Error: "hosted file not found"})
+		return
+	}
+
+	filename := path.Base(portal.HostRelpath)
+	contentType := mime.TypeByExtension(filepath.Ext(filename))
+	if contentType == "" {
+		contentType = "application/octet-stream"
+	}
+	w.Header().Set("Content-Type", contentType)
+	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", filename))
+	// ServeContent negotiates range requests (resumable downloads) and HEAD.
+	http.ServeContent(w, r, filename, info.ModTime(), file)
+}
+
+// loadHostPortal loads a portal and confirms it is in host mode, writing the
+// appropriate error response and returning ok=false otherwise.
+func (s *Server) loadHostPortal(w http.ResponseWriter, portalID string) (control.Portal, bool) {
+	portal, err := s.store.PortalByID(portalID)
+	if err != nil {
+		switch {
+		case errors.Is(err, control.ErrPortalNotFound):
+			writeJSON(w, http.StatusNotFound, errorResponse{Error: "portal not found"})
+		case errors.Is(err, control.ErrPortalClosed):
+			writeJSON(w, http.StatusGone, errorResponse{Error: "portal expired"})
+		default:
+			writeJSON(w, http.StatusInternalServerError, errorResponse{Error: "failed to load portal"})
+		}
+		return control.Portal{}, false
+	}
+	if portal.Mode != control.PortalModeHost {
+		writeJSON(w, http.StatusNotFound, errorResponse{Error: "portal not found"})
+		return control.Portal{}, false
+	}
+	return portal, true
 }
 
 func (s *Server) handleUploads(w http.ResponseWriter, r *http.Request) {
@@ -1765,6 +1957,26 @@ func cleanupUploadArtifacts(partPath, metaPath string) {
 	if metaPath != "" {
 		_ = os.Remove(metaPath)
 	}
+}
+
+// hostFilePath returns the path to serve for a host portal, but only if the file
+// currently at DestAbs+HostRelpath is the same file (by device+inode) pinned at
+// creation. os.SameFile rejects a symlink, hard link, or directory swapped into
+// the path afterwards — keeping downloads from serving an unintended file — while
+// still allowing in-place edits of the original. Returns false if it's gone.
+func hostFilePath(portal control.Portal) (string, bool) {
+	if portal.HostFileInfo == nil {
+		return "", false
+	}
+	finalAbs, err := pathsafe.JoinAndVerify(portal.DestAbs, portal.HostRelpath)
+	if err != nil {
+		return "", false
+	}
+	info, err := os.Stat(finalAbs)
+	if err != nil || !info.Mode().IsRegular() || !os.SameFile(info, portal.HostFileInfo) {
+		return "", false
+	}
+	return finalAbs, true
 }
 
 func resolveFinalRelpath(destAbs, relpath, policy string) (string, string, error) {

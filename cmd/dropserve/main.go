@@ -43,6 +43,14 @@ func main() {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
 		}
+	case "host":
+		if err := cli.RunHost(os.Args[2:], os.Stdout, os.Stderr); err != nil {
+			if errors.Is(err, flag.ErrHelp) {
+				return
+			}
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
 	case "serve":
 		if err := runServe(os.Args[2:]); err != nil {
 			fmt.Fprintln(os.Stderr, err)
@@ -152,6 +160,7 @@ func usage() {
 	fmt.Fprintln(os.Stderr, "\nUsage:")
 	fmt.Fprintln(os.Stderr, "  dropserve (defaults to: open)")
 	fmt.Fprintln(os.Stderr, "  dropserve open [--minutes N] [--reusable] [--policy overwrite|autorename] [--host HOST] [--port N]")
+	fmt.Fprintln(os.Stderr, "  dropserve host [--minutes N] [--host HOST] [--port N] <file>")
 	fmt.Fprintln(os.Stderr, "  dropserve serve [--port N]")
 	fmt.Fprintln(os.Stderr, "  dropserve version")
 }

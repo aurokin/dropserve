@@ -8,13 +8,15 @@
     "build": "tsc -p tsconfig.json --noEmit && vite build",
     "postbuild": "node ./scripts/sync-go-assets.mjs",
     "preview": "vite preview",
-    "sync-go-assets": "node ./scripts/sync-go-assets.mjs"
+    "sync-go-assets": "node ./scripts/sync-go-assets.mjs",
+    "e2e": "playwright test"
   },
   "dependencies": {
     "react": "^18.2.0",
     "react-dom": "^18.2.0"
   },
   "devDependencies": {
+    "@playwright/test": "^1.60.0",
     "@types/react": "^19.2.10",
     "@types/react-dom": "^19.2.3",
     "@vitejs/plugin-react": "^5.1.2",
