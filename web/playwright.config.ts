@@ -1,10 +1,11 @@
 import { defineConfig } from "@playwright/test";
+import { PUBLIC_PORT } from "./e2e/ports";
 
 // E2E regression suite for AUR-32. Runs against the real built binary (the same
 // `dropserve serve` users run locally), driving the browser through Chrome only.
 // The webServer step rebuilds the web assets, embeds them into the Go binary,
 // and starts the server before tests run.
-const PORT = 18099;
+const PORT = PUBLIC_PORT;
 
 export default defineConfig({
   testDir: "./e2e",

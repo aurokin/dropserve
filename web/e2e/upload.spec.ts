@@ -2,6 +2,7 @@ import { test, expect, type APIRequestContext } from "@playwright/test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { CONTROL_PORT } from "./ports";
 
 // AUR-32 regression suite. Drives the real built binary through Chrome and
 // verifies on-disk results for the upload behaviours that have regressed before:
@@ -10,8 +11,14 @@ import path from "node:path";
 
 type PortalOpts = { dest: string; reusable?: boolean; policy?: "overwrite" | "autorename" };
 
+// The control plane is bound to loopback on the public port + 1 (see
+// config.ControlAddr / e2e/ports.ts), so portals are minted there rather than on
+// the public listener — which no longer serves /api/control/*. Tests run on the
+// same host.
+const CONTROL_BASE = `http://127.0.0.1:${CONTROL_PORT}`;
+
 async function createPortal(request: APIRequestContext, opts: PortalOpts): Promise<string> {
-  const res = await request.post("/api/control/portals", {
+  const res = await request.post(`${CONTROL_BASE}/api/control/portals`, {
     data: {
       dest_abs: opts.dest,
       open_minutes: 60,
@@ -221,4 +228,14 @@ test("cancel while initializing stops the upload before it transfers", async ({ 
   // Give any erroneous PUT time to fire, then confirm nothing was written.
   await page.waitForTimeout(1_000);
   expect(listFiles(dest)).toEqual([]);
+});
+
+test("control API is not served on the public listener", async ({ request }) => {
+  // The request fixture's baseURL is the public port. Control lives on loopback
+  // only, so minting a portal here must fail (no portal created).
+  const res = await request.post("/api/control/portals", {
+    data: { dest_abs: tmpDir("ds-dest-"), open_minutes: 5, reusable: true }
+  });
+  expect(res.ok()).toBeFalsy();
+  expect(res.status()).toBe(404);
 });
