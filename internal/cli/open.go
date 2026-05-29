@@ -11,16 +11,15 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"time"
 
+	"dropserve/internal/config"
 	"dropserve/internal/control"
 )
 
 const (
 	defaultBaseURL     = "http://127.0.0.1:8080"
-	defaultPublicPort  = 8080
 	defaultOpenMinutes = 15
 )
 
@@ -104,21 +103,30 @@ func canonicalizeCwd() (string, error) {
 	return resolved, nil
 }
 
+// resolveBaseURL returns the base URL for the control API. Precedence:
+//  1. --port — an explicit per-invocation port; the printed link uses it too, so
+//     it wins over the ambient env URLs to keep the link and control target on
+//     the same server.
+//  2. DROPSERVE_CONTROL_URL — explicit control endpoint, used verbatim.
+//  3. DROPSERVE_URL — legacy control-endpoint override, used verbatim.
+//  4. derived from the public port via config.PublicPort
+//     (DROPSERVE_ADDR/DROPSERVE_PUBLIC_ADDR/DROPSERVE_PORT) as the loopback
+//     control port (public port + 1; see config.ControlAddr).
+//
+// Deriving from the same public-port source the server binds keeps the CLI and
+// server pointed at the same control port. config.ControlAddr always returns a
+// clean loopback host:port, so the derived forms just need the http:// prefix.
 func resolveBaseURL(portOverride int) string {
 	if portOverride > 0 {
-		return fmt.Sprintf("http://127.0.0.1:%d", portOverride)
+		return "http://" + config.ControlAddr(config.PublicPort(portOverride))
 	}
-	raw := strings.TrimSpace(os.Getenv("DROPSERVE_URL"))
-	if raw == "" {
-		raw = strings.TrimSpace(os.Getenv("DROPSERVE_ADDR"))
+	if raw := strings.TrimSpace(os.Getenv("DROPSERVE_CONTROL_URL")); raw != "" {
+		return normalizeBaseURL(raw)
 	}
-	if raw == "" {
-		raw = strings.TrimSpace(os.Getenv("DROPSERVE_PUBLIC_ADDR"))
+	if raw := strings.TrimSpace(os.Getenv("DROPSERVE_URL")); raw != "" {
+		return normalizeBaseURL(raw)
 	}
-	if raw == "" {
-		raw = strings.TrimSpace(os.Getenv("DROPSERVE_CONTROL_URL"))
-	}
-	return normalizeBaseURL(raw)
+	return "http://" + config.ControlAddr(config.PublicPort(0))
 }
 
 func normalizeBaseURL(raw string) string {
@@ -209,47 +217,11 @@ func resolveHost(override string) (string, error) {
 	return ip.String(), nil
 }
 
+// publicPortFromEnv resolves the public port for the printed link, using the
+// same source the server binds (config.PublicAddr) so the link, the server's
+// public listener, and the derived control port all agree.
 func publicPortFromEnv(portOverride int) int {
-	if portOverride > 0 {
-		return portOverride
-	}
-	if port := strings.TrimSpace(os.Getenv("DROPSERVE_PORT")); port != "" {
-		if portValue, err := strconv.Atoi(port); err == nil {
-			return portValue
-		}
-	}
-
-	addr := strings.TrimSpace(os.Getenv("DROPSERVE_ADDR"))
-	if addr == "" {
-		addr = strings.TrimSpace(os.Getenv("DROPSERVE_PUBLIC_ADDR"))
-	}
-	if addr == "" {
-		return defaultPublicPort
-	}
-
-	if strings.Contains(addr, "://") {
-		if parsed, err := url.Parse(addr); err == nil {
-			if parsed.Port() == "" {
-				return defaultPublicPort
-			}
-			if portValue, err := strconv.Atoi(parsed.Port()); err == nil {
-				return portValue
-			}
-			return defaultPublicPort
-		}
-	}
-
-	_, port, err := net.SplitHostPort(addr)
-	if err != nil {
-		return defaultPublicPort
-	}
-
-	portValue, err := strconv.Atoi(port)
-	if err != nil {
-		return defaultPublicPort
-	}
-
-	return portValue
+	return config.PublicPort(portOverride)
 }
 
 func formatPortalURL(host string, port int, portalID string) string {

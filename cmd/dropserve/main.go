@@ -6,7 +6,6 @@ import (
 	"flag"
 	"fmt"
 	"log"
-	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -76,26 +75,25 @@ func runServe(args []string) error {
 		return err
 	}
 
-	addr := addrFromEnv(port)
+	publicAddr := config.PublicAddr(port)
+	controlAddr := config.ControlAddr(config.PublicPort(port))
 	store := control.NewStore()
 	publicLogger := log.New(os.Stdout, "public ", log.LstdFlags)
-
 	controlLogger := log.New(os.Stdout, "control ", log.LstdFlags)
-	publicHandler := publicapi.NewServer(store, publicLogger).Handler()
-	controlHandler := control.NewServer(store, controlLogger).Handler()
-	mux := http.NewServeMux()
-	mux.Handle("/api/control/", controlHandler)
-	mux.Handle("/", publicHandler)
 
-	server := &http.Server{
-		Addr:              addr,
-		Handler:           mux,
+	// The control API binds loopback only so it is never reachable across the
+	// LAN; the public API (uploads + pages + downloads) binds the public address.
+	publicMux := http.NewServeMux()
+	publicMux.Handle("/", publicapi.NewServer(store, publicLogger).Handler())
+	publicServer := &http.Server{
+		Addr:              publicAddr,
+		Handler:           publicMux,
 		ReadHeaderTimeout: 5 * time.Second,
 	}
-	if host, _, err := net.SplitHostPort(addr); err == nil {
-		if host == "" || host == "0.0.0.0" || host == "::" {
-			publicLogger.Printf("warning: binding to %s; ensure /api/control/* is blocked at the proxy", addr)
-		}
+	controlServer := &http.Server{
+		Addr:              controlAddr,
+		Handler:           control.NewServer(store, controlLogger).Handler(),
+		ReadHeaderTimeout: 5 * time.Second,
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -118,13 +116,18 @@ func runServe(args []string) error {
 		<-ctx.Done()
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		_ = server.Shutdown(shutdownCtx)
+		_ = publicServer.Shutdown(shutdownCtx)
+		_ = controlServer.Shutdown(shutdownCtx)
 	}()
 
-	errCh := make(chan error, 1)
+	errCh := make(chan error, 2)
 	go func() {
-		publicLogger.Printf("server listening on %s", addr)
-		errCh <- server.ListenAndServe()
+		publicLogger.Printf("public API listening on %s", publicAddr)
+		errCh <- publicServer.ListenAndServe()
+	}()
+	go func() {
+		controlLogger.Printf("control API listening on %s (loopback only)", controlAddr)
+		errCh <- controlServer.ListenAndServe()
 	}()
 
 	err := <-errCh
@@ -133,26 +136,6 @@ func runServe(args []string) error {
 	}
 
 	return nil
-}
-
-func addrFromEnv(portOverride int) string {
-	if portOverride > 0 {
-		return fmt.Sprintf("0.0.0.0:%d", portOverride)
-	}
-	addr := os.Getenv("DROPSERVE_ADDR")
-	if addr == "" {
-		addr = os.Getenv("DROPSERVE_PUBLIC_ADDR")
-	}
-	if addr == "" {
-		addr = os.Getenv("DROPSERVE_PORT")
-		if addr != "" {
-			return "0.0.0.0:" + addr
-		}
-	}
-	if addr == "" {
-		return "0.0.0.0:8080"
-	}
-	return addr
 }
 
 func usage() {
